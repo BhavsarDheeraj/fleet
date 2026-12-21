@@ -1,8 +1,8 @@
-// Posts account and fleet problems to a Microsoft Teams channel through a Teams "Workflows" webhook
-// (Teams channel → ⋯ → Workflows → "Send webhook alerts to a channel"). Only audit events listed in RULES
-// are sent; each kind of alert is sent at most once per cooldown so a flapping account can't flood the channel.
+// Posts account, fleet and policy problems to Microsoft Teams (a Workflows webhook: channel → ⋯ → Workflows →
+// "Send webhook alerts to a channel") and/or Slack (an incoming webhook). Only audit events listed in RULES are sent;
+// each kind of alert is sent at most once per cooldown so a flapping account can't flood the channel.
 import type { AuditEvent } from "./types.ts";
-import { log } from "./engine.ts";
+import { formatTime, log } from "./engine.ts";
 
 type Level = "critical" | "warning" | "good";
 
@@ -34,6 +34,18 @@ const RULES: Record<string, Rule> = {
   "account.recovered": { level: "good", cooldownMs: 0, title: (e) => `Claude account working again: ${e.accountEmail}` },
   "account.limit_reset": { level: "good", cooldownMs: 0, title: (e) => `Claude reset the limit: ${e.accountEmail}` },
   "fleet.capacity_restored": { level: "good", cooldownMs: 0, title: () => "All devices have a working Claude account again" },
+  "policy.limit_reached": {
+    level: "critical", cooldownMs: 60 * MIN, key: (e) => `policy.limit_reached:${e.ownerEmail}:${e.detail.includes("weekly") ? "w" : "d"}`,
+    title: (e) => `Token cap reached: ${e.ownerEmail}`,
+  },
+  "policy.limit_near": {
+    level: "warning", cooldownMs: 6 * 60 * MIN, key: (e) => `policy.limit_near:${e.ownerEmail}:${e.detail.includes("weekly") ? "w" : "d"}`,
+    title: (e) => `Token cap almost reached: ${e.ownerEmail}`,
+  },
+  "policy.model_violation": {
+    level: "warning", cooldownMs: 6 * 60 * MIN, key: (e) => `policy.model_violation:${e.deviceId}:${e.detail.slice(0, 80)}`,
+    title: (e) => `A model outside policy was used${e.ownerEmail ? ` by ${e.ownerEmail}` : ""}`,
+  },
 };
 
 const STYLE: Record<Level, { color: string; label: string }> = {
@@ -44,24 +56,35 @@ const STYLE: Record<Level, { color: string; label: string }> = {
 
 export interface AlertSender {
   readonly enabled: boolean;
+  /** Names of the connected channels, e.g. ["Teams", "Slack"]. */
+  readonly channels: string[];
   handle(e: AuditEvent): void;
   sendTest(by: string): Promise<void>;
 }
 
-export class TeamsAlerts implements AlertSender {
+const when = (at: number, timeZone: string) => formatTime(at, timeZone);
+
+/** Posts alert messages to one webhook, at most once per rule cooldown, retrying failed posts in order. */
+abstract class WebhookAlerts implements AlertSender {
+  abstract readonly name: string;
   private readonly lastSent = new Map<string, number>();
   private queue: Promise<void> = Promise.resolve();
+  protected readonly webhookUrl: string | undefined;
+  protected readonly dashboardUrl: string | undefined;
+  protected readonly timeZone: string;
 
-  private readonly webhookUrl: string | undefined;
-  private readonly dashboardUrl: string | undefined;
-
-  constructor(webhookUrl: string | undefined, dashboardUrl: string | undefined) {
+  constructor(webhookUrl: string | undefined, dashboardUrl: string | undefined, timeZone = "UTC") {
     this.webhookUrl = webhookUrl;
     this.dashboardUrl = dashboardUrl;
+    this.timeZone = timeZone;
   }
 
   get enabled(): boolean {
     return Boolean(this.webhookUrl);
+  }
+
+  get channels(): string[] {
+    return this.enabled ? [this.name] : [];
   }
 
   handle(e: AuditEvent): void {
@@ -71,25 +94,45 @@ export class TeamsAlerts implements AlertSender {
     const now = Date.now();
     if (rule.cooldownMs > 0 && now - (this.lastSent.get(key) ?? 0) < rule.cooldownMs) return;
     this.lastSent.set(key, now);
-    this.enqueue(this.card(rule.level, rule.title(e), e.detail, e.deviceName ? [["Device", e.deviceName]] : [], e.at));
+    this.enqueue(this.format(rule.level, rule.title(e), e.detail, e.deviceName ? [["Device", e.deviceName]] : [], e.at));
   }
 
   async sendTest(by: string): Promise<void> {
-    if (!this.webhookUrl) throw new Error("Teams alerts are not set up (FLEET_TEAMS_WEBHOOK_URL is empty)");
-    await this.post(this.card("good", "Fleet alerts are connected", `Test alert sent by ${by}. Account problems will be posted in this channel.`, [], Date.now()));
+    if (!this.webhookUrl) throw new Error(`${this.name} alerts are not set up`);
+    await this.post(this.format("good", "Fleet alerts are connected", `Test alert sent by ${by}. Account problems will be posted in this channel.`, [], Date.now()));
   }
 
-  private card(level: Level, title: string, detail: string, facts: Array<[string, string]>, at: number) {
+  protected abstract format(level: Level, title: string, detail: string, facts: Array<[string, string]>, at: number): unknown;
+
+  /** Sends in order, retrying a failed post a few times; an alert is never allowed to break the hub. */
+  private enqueue(payload: unknown): void {
+    this.queue = this.queue.then(async () => {
+      for (const delay of [0, 5_000, 30_000, 120_000]) {
+        if (delay) await new Promise((r) => setTimeout(r, delay).unref?.());
+        try { await this.post(payload); return; } catch (err) { log(`${this.name} alert failed: ${err instanceof Error ? err.message : err}`); }
+      }
+    });
+  }
+
+  private async post(payload: unknown): Promise<void> {
+    const res = await fetch(this.webhookUrl!, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload), signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) throw new Error(`${this.name} webhook returned ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  }
+}
+
+/** Microsoft Teams through a Workflows webhook, as an Adaptive Card. */
+export class TeamsAlerts extends WebhookAlerts {
+  readonly name = "Teams";
+
+  protected format(level: Level, title: string, detail: string, facts: Array<[string, string]>, at: number) {
     const style = STYLE[level];
     const body: unknown[] = [
       { type: "TextBlock", text: style.label, size: "Small", weight: "Bolder", color: style.color, spacing: "None" },
       { type: "TextBlock", text: title, size: "Medium", weight: "Bolder", wrap: true, spacing: "Small" },
       { type: "TextBlock", text: detail, wrap: true, spacing: "Small" },
-      {
-        type: "FactSet", spacing: "Small",
-        facts: [...facts, ["Time", new Date(at).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" }) + " IST"]]
-          .map(([title, value]) => ({ title, value })),
-      },
+      { type: "FactSet", spacing: "Small", facts: [...facts, ["Time", when(at, this.timeZone)]].map(([title, value]) => ({ title, value })) },
     ];
     return {
       type: "message",
@@ -103,21 +146,53 @@ export class TeamsAlerts implements AlertSender {
       }],
     };
   }
+}
 
-  /** Sends in order, retrying a failed post a few times; an alert is never allowed to break the hub. */
-  private enqueue(payload: unknown): void {
-    this.queue = this.queue.then(async () => {
-      for (const delay of [0, 5_000, 30_000, 120_000]) {
-        if (delay) await new Promise((r) => setTimeout(r, delay).unref?.());
-        try { await this.post(payload); return; } catch (err) { log(`Teams alert failed: ${err instanceof Error ? err.message : err}`); }
-      }
-    });
+const SLACK_ICON: Record<Level, string> = { critical: ":red_circle:", warning: ":large_yellow_circle:", good: ":large_green_circle:" };
+/** Slack mrkdwn treats these three characters as markup. */
+const slackEscape = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+/** Slack through an incoming webhook, as Block Kit. */
+export class SlackAlerts extends WebhookAlerts {
+  readonly name = "Slack";
+
+  protected format(level: Level, title: string, detail: string, facts: Array<[string, string]>, at: number) {
+    const context = [...facts, ["Time", when(at, this.timeZone)]].map(([k, v]) => `${k}: ${slackEscape(v!)}`).join("  ·  ");
+    return {
+      text: `${STYLE[level].label}: ${title}`,
+      blocks: [
+        { type: "section", text: { type: "mrkdwn", text: `${SLACK_ICON[level]} *${STYLE[level].label}*\n*${slackEscape(title)}*\n${slackEscape(detail)}` },
+          ...(this.dashboardUrl ? { accessory: { type: "button", text: { type: "plain_text", text: "Open Fleet" }, url: this.dashboardUrl } } : {}) },
+        { type: "context", elements: [{ type: "mrkdwn", text: context }] },
+      ],
+    };
+  }
+}
+
+/** Sends every alert to each connected channel. */
+export class Alerts implements AlertSender {
+  private readonly senders: AlertSender[];
+
+  constructor(senders: AlertSender[]) {
+    this.senders = senders;
   }
 
-  private async post(payload: unknown): Promise<void> {
-    const res = await fetch(this.webhookUrl!, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload), signal: AbortSignal.timeout(15_000),
-    });
-    if (!res.ok) throw new Error(`Teams webhook returned ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  get enabled(): boolean {
+    return this.senders.some((s) => s.enabled);
+  }
+
+  get channels(): string[] {
+    return this.senders.flatMap((s) => s.channels);
+  }
+
+  handle(e: AuditEvent): void {
+    for (const s of this.senders) s.handle(e);
+  }
+
+  async sendTest(by: string): Promise<void> {
+    const on = this.senders.filter((s) => s.enabled);
+    if (!on.length) throw new Error("No alert channel is set up (FLEET_TEAMS_WEBHOOK_URL or FLEET_SLACK_WEBHOOK_URL)");
+    const failed = (await Promise.allSettled(on.map((s) => s.sendTest(by)))).flatMap((r) => (r.status === "rejected" ? [String(r.reason?.message ?? r.reason)] : []));
+    if (failed.length) throw new Error(failed.join("; "));
   }
 }

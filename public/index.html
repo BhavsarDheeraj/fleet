@@ -435,6 +435,7 @@
         <a href="#fleet" data-tab="fleet">Fleet</a>
         <a href="#users" data-tab="users" data-admin>Users</a>
         <a href="#usage" data-tab="usage">Usage</a>
+        <a href="#policies" data-tab="policies">Policies</a>
         <a href="#activity" data-tab="activity">Activity</a>
       </nav>
       <span class="spacer"></span>
@@ -479,7 +480,7 @@
     </section>
 
     <section class="block" data-admin data-super aria-labelledby="h-alerts">
-      <div class="block-head"><h2 id="h-alerts">Teams alerts</h2></div>
+      <div class="block-head"><h2 id="h-alerts">Alerts</h2></div>
       <div class="card" id="alerts"></div>
     </section>
    </div>
@@ -492,10 +493,31 @@
       <label class="field grow"><span>Name <span class="dim">(optional)</span></span><input name="name" autocomplete="off"></label>
       <label class="field grow">Password<input type="password" name="password" minlength="10" required autocomplete="new-password" placeholder="10+ characters"></label>
       <label class="field">Role<select name="role"><option value="user">User</option><option value="admin">Admin (sees everyone's usage)</option><option value="superadmin">Superadmin</option></select></label>
+      <label class="field">Policy<select name="policyId" id="user-form-policy"></select></label>
       <button class="primary">Add user</button>
     </form>
     <div class="err" id="user-err" role="alert"></div>
     <div id="users" style="margin-top:14px"></div>
+   </div>
+
+   <div data-page="policies" hidden>
+    <div class="page-head">
+      <div><h1>Policies</h1><p id="pol-sub">The rules you work under: which models you can pick, how many tokens you can use, and how many devices you can add.</p></div>
+      <span class="spacer"></span>
+      <button class="primary" id="add-policy" data-super>New policy</button>
+    </div>
+    <section class="block" aria-labelledby="h-my-limits">
+      <div class="block-head"><h2 id="h-my-limits">Your limits</h2></div>
+      <div class="card" id="my-limits"></div>
+    </section>
+    <section class="block" data-admin aria-labelledby="h-people-limits">
+      <div class="block-head"><h2 id="h-people-limits">People</h2><span class="count" id="people-limits-count"></span></div>
+      <div id="people-limits"></div>
+    </section>
+    <section class="block" data-admin aria-labelledby="h-policy-list">
+      <div class="block-head"><h2 id="h-policy-list">Policies</h2><span class="count" id="policies-count"></span></div>
+      <div id="policies-list"></div>
+    </section>
    </div>
 
    <div data-page="usage" hidden>
@@ -505,6 +527,7 @@
       <div class="seg" id="usage-range" role="group" aria-label="Time range">
         <button type="button" data-days="1">24 hours</button><button type="button" data-days="7" aria-pressed="true">7 days</button><button type="button" data-days="14">14 days</button>
       </div>
+      <a class="btn" id="usage-csv" href="/api/usage.csv?days=7" download title="Tokens per person and model for the selected range, for spreadsheets and chargeback">Export CSV</a>
     </div>
     <div class="stats" id="usage-stats" aria-label="Usage summary"></div>
     <div class="u-grid">
@@ -535,6 +558,7 @@
         <option value="device.error|enroll_failed|needs_login|blocked|billing_failure">Problems</option>
         <option value="user.">Users & sign-ins</option>
         <option value="account.|settings.">Accounts & rules</option>
+        <option value="policy.">Policies & caps</option>
       </select></label>
       <label class="field grow">Search<input type="search" id="audit-q" placeholder="Filter by text, e.g. an email"></label>
     </div>
@@ -846,12 +870,12 @@ function renderSettings() {
 }
 
 function renderAlerts() {
-  const on = data.alerts?.teams;
-  $("#alerts").innerHTML = on
-    ? `<div class="row" style="flex-wrap:wrap;gap:12px;justify-content:space-between"><div style="min-width:0"><div class="title">Connected</div>
-        <div class="small muted">Posts to your Teams channel when an account runs out of usage, isn't renewed, needs a new sign-in, or devices are left without a working account, and again when it's fixed.</div></div>
+  const on = data.alerts?.channels ?? [];
+  $("#alerts").innerHTML = on.length
+    ? `<div class="row" style="flex-wrap:wrap;gap:12px;justify-content:space-between"><div style="min-width:0"><div class="title">Connected: ${on.map(esc).join(" and ")}</div>
+        <div class="small muted">Posts when an account runs out of usage, isn't renewed, needs a new sign-in, devices are left without a working account, or someone nears or hits a token cap or uses a model outside policy, and again when it's fixed.</div></div>
         <button type="button" data-act="alerts-test">Send test alert</button></div>`
-    : `<div class="title">Not connected</div><div class="small muted">Set <code>FLEET_TEAMS_WEBHOOK_URL</code> on the hub to a Teams Workflows webhook for your channel.</div>`;
+    : `<div class="title">Not connected</div><div class="small muted">Set <code>FLEET_SLACK_WEBHOOK_URL</code> (a Slack incoming webhook) and/or <code>FLEET_TEAMS_WEBHOOK_URL</code> (a Teams Workflows webhook) on the hub.</div>`;
 }
 
 function renderAuthConfig() {
@@ -899,6 +923,120 @@ function renderUsers() {
     }).join("")}</tbody></table></div>`;
 }
 
+/* ---------- policies ---------- */
+/** "2.5M", "800k", "1,000,000" → tokens; "" → null (no cap). */
+function parseTokens(v) {
+  const t = String(v ?? "").trim().replace(/[,_\s]/g, "").toLowerCase();
+  if (!t) return null;
+  const m = /^(\d+(?:\.\d+)?)([kmb]?)$/.exec(t);
+  if (!m) throw new Error(`"${v}" isn't a token count; use numbers like 500k or 2M`);
+  return Math.round(Number(m[1]) * { "": 1, k: 1e3, m: 1e6, b: 1e9 }[m[2]]);
+}
+/** Caps as people type them: 2000000 → "2M". */
+const capText = (n) => n === null ? "" : n % 1e9 === 0 ? `${n / 1e9}B` : n % 1e6 === 0 ? `${n / 1e6}M` : n % 1e5 === 0 ? `${n / 1e6}M` : n % 1e3 === 0 ? `${n / 1e3}k` : String(n);
+function tokenMeter(label, used, cap, resetsAt) {
+  const reset = label ? `${label} <span class="dim">· resets in ${until(resetsAt)}</span>` : `<span class="dim">resets in ${until(resetsAt)}</span>`;
+  if (cap === null) return `<div class="meter"><div class="label"><span>${reset}</span><b>${fmtN(used)} · no cap</b></div></div>`;
+  const pct = Math.round((used / cap) * 100);
+  const cls = pct >= 100 ? "bad" : pct >= 80 ? "warn" : "";
+  return `<div class="meter"><div class="label"><span>${reset}</span><b>${fmtN(used)} of ${fmtN(cap)}</b></div>
+    <div class="bar" role="meter" aria-label="${esc(label || "Tokens")}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.min(100, pct)}"><i class="${cls}" style="width:${Math.min(100, pct)}%"></i></div></div>`;
+}
+const policyName = (id) => data.gov?.policies.find((p) => p.id === id)?.name ?? "Default";
+const modelsText = (p) => p.allowedModels.length ? p.allowedModels.map(esc).join(", ") : "Every model";
+
+function renderPolicies() {
+  const g = data.gov;
+  if (!g) return;
+  const me = g.people.find((x) => x.email === data.me.email);
+  const mine = g.policies.find((p) => p.id === (me?.policyId ?? "default")) ?? g.policies[0];
+  $("#my-limits").innerHTML = !mine ? "" : `
+    <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px"><div class="title">${esc(mine.name)} policy</div>
+      ${me?.blocked ? `<span class="pill bad">Signed out: ${esc(me.blocked)}</span>` : ""}</div>
+    <div class="small muted" style="margin-top:6px">Models: <b>${modelsText(mine)}</b> · Devices: <b>${me?.devices ?? 0}${mine.maxDevices ? ` of ${mine.maxDevices}` : ""}</b> · Extra usage: <b>${mine.allowExtraUsage ? "allowed" : "not allowed"}</b>
+      ${mine.dailyTokenLimit || mine.weeklyTokenLimit ? ` · At the cap: <b>${mine.onLimit === "block" ? "devices are signed out until it resets" : "an alert is sent"}</b>` : ""}</div>
+    ${me ? tokenMeter("Today (UTC)", me.dayTokens, mine.dailyTokenLimit, me.dayResetsAt) + tokenMeter("This week", me.weekTokens, mine.weeklyTokenLimit, me.weekResetsAt) : ""}
+    <p class="small muted" style="margin:10px 0 0">Tokens counted: input, output and cache writes from your devices (cache reads are free and not counted).</p>`;
+  $("#pol-sub").textContent = isAdmin()
+    ? "Group people under policies: which models they can pick, which Claude accounts and paid extra usage their devices may use, daily and weekly token caps, and how many devices they can add."
+    : "The rules you work under: which models you can pick, how many tokens you can use, and how many devices you can add.";
+  if (!isAdmin()) return;
+
+  const policyOptions = (cur) => g.policies.map((p) => `<option value="${p.id}" ${p.id === cur ? "selected" : ""}>${esc(p.name)}</option>`).join("");
+  if (isSuper() && document.activeElement?.id !== "user-form-policy") $("#user-form-policy").innerHTML = policyOptions("default");
+  $("#people-limits-count").textContent = g.people.length;
+  if (!document.activeElement?.closest?.("#people-limits")) {
+    $("#people-limits").innerHTML = `<div class="table-wrap stack"><table class="stack"><thead><tr><th scope="col">Person</th><th scope="col">Policy</th><th scope="col">Today</th><th scope="col">This week</th><th scope="col">Devices</th></tr></thead><tbody>
+      ${g.people.map((x) => {
+        const p = g.policies.find((q) => q.id === x.policyId) ?? g.policies[0];
+        const sel = isSuper()
+          ? `<label class="sr-only" for="pol-${esc(x.email)}">Policy for ${esc(x.email)}</label><select id="pol-${esc(x.email)}" data-act="user-policy" data-id="${esc(x.email)}">${policyOptions(x.policyId)}</select>`
+          : esc(p.name);
+        return `<tr><td class="lead"><div class="title">${esc(userName(x.email))}</div>${x.blocked ? `<span class="pill bad">Signed out: ${esc(x.blocked)}</span>` : ""}</td>
+          <td data-label="Policy">${sel}</td>
+          <td data-label="Today" style="min-width:160px">${tokenMeter("", x.dayTokens, p.dailyTokenLimit, x.dayResetsAt)}</td>
+          <td data-label="This week" style="min-width:160px">${tokenMeter("", x.weekTokens, p.weeklyTokenLimit, x.weekResetsAt)}</td>
+          <td data-label="Devices" class="num">${x.devices}${p.maxDevices ? ` / ${p.maxDevices}` : ""}</td></tr>`;
+      }).join("")}</tbody></table></div>`;
+  }
+  $("#policies-count").textContent = g.policies.length;
+  if (document.activeElement?.closest?.("#policies-list")) return;
+  const accounts = data.accounts ?? [];
+  $("#policies-list").innerHTML = g.policies.map((p) => {
+    const members = g.people.filter((x) => x.policyId === p.id).length;
+    return `<form class="card settings policy-form" data-id="${p.id}" style="margin-bottom:14px" aria-label="${esc(p.name)} policy">
+      <fieldset style="display:contents" ${isSuper() ? "" : "disabled"}>
+      <div class="field" style="grid-column:1/-1"><div class="title">${esc(p.name)}${p.id === "default" ? ` <span class="pill">Everyone not on another policy</span>` : ""}</div>
+        <span class="hint">${members} ${members === 1 ? "person" : "people"}</span></div>
+      <label class="field">Name<input name="name" value="${esc(p.name)}" maxlength="60" required></label>
+      <label class="field">Allowed models<input name="allowedModels" value="${esc(p.allowedModels.join(", "))}" placeholder="Every model" spellcheck="false">
+        <span class="hint">Comma-separated: families (sonnet, haiku), versions (opus-4-5) or model IDs. Set as Claude Code's model allowlist on each device.</span></label>
+      <label class="field">Daily token cap<input name="dailyTokenLimit" value="${capText(p.dailyTokenLimit)}" placeholder="No cap" inputmode="decimal">
+        <span class="hint">Per person, per UTC day. e.g. 5M</span></label>
+      <label class="field">Weekly token cap<input name="weeklyTokenLimit" value="${capText(p.weeklyTokenLimit)}" placeholder="No cap" inputmode="decimal">
+        <span class="hint">Per person, from Monday 00:00 UTC. e.g. 20M</span></label>
+      <label class="field">At the cap<select name="onLimit"><option value="alert" ${p.onLimit === "alert" ? "selected" : ""}>Alert only</option><option value="block" ${p.onLimit === "block" ? "selected" : ""}>Sign their devices out until it resets</option></select></label>
+      <label class="field">Devices per person<input name="maxDevices" type="number" min="1" max="1000" value="${p.maxDevices ?? ""}" placeholder="No limit"></label>
+      <div class="field" style="grid-column:1/-1">Claude accounts these devices may use <span class="hint">None ticked means every account.</span>
+        <div class="row" style="flex-wrap:wrap;gap:6px 16px;margin-top:6px">${accounts.length ? accounts.map((a) => `<label class="small"><input type="checkbox" name="accountIds" value="${a.id}" ${p.accountIds.includes(a.id) ? "checked" : ""}> ${esc(a.label || a.email)}</label>`).join("") : `<span class="hint">No Claude accounts yet.</span>`}</div></div>
+      <label class="toggle"><input type="checkbox" name="allowExtraUsage" ${p.allowExtraUsage ? "checked" : ""}>
+        <span><b>Allow paid extra usage</b><br><span class="hint">Off: these devices never use an account that is past its plan limit and spending extra-usage credits.</span></span></label>
+      ${isSuper() ? `<div class="save"><button class="primary">Save policy</button>${p.id === "default" ? "" : `<button type="button" class="link danger" data-act="policy-delete" data-id="${p.id}">Remove</button>`}<span class="small muted" role="status"></span></div>` : ""}
+      </fieldset></form>`;
+  }).join("");
+}
+document.addEventListener("submit", async (e) => {
+  const form = e.target.closest?.(".policy-form");
+  if (!form) return;
+  e.preventDefault();
+  const f = new FormData(form);
+  const msg = form.querySelector('[role="status"]');
+  await busy(e.submitter, async () => {
+    try {
+      const body = {
+        name: f.get("name"),
+        allowedModels: String(f.get("allowedModels") ?? "").split(/[,\s]+/).filter(Boolean),
+        dailyTokenLimit: parseTokens(f.get("dailyTokenLimit")),
+        weeklyTokenLimit: parseTokens(f.get("weeklyTokenLimit")),
+        onLimit: f.get("onLimit"),
+        maxDevices: f.get("maxDevices") ? Number(f.get("maxDevices")) : null,
+        accountIds: f.getAll("accountIds"),
+        allowExtraUsage: f.get("allowExtraUsage") === "on",
+      };
+      await api(`/api/policies/${form.dataset.id}`, { method: "PATCH", body });
+      document.activeElement?.blur();
+      await load();
+      toast("Policy saved");
+    } catch (err) { msg.textContent = err.message; }
+  });
+});
+$("#add-policy").onclick = async () => {
+  const name = await ask({ title: "New policy", text: "Name it after the group it's for, e.g. Interns or Contractors. It starts with no limits.", input: "", ok: "Create" });
+  if (!name) return;
+  try { await api("/api/policies", { body: { name } }); await load(); toast("Policy created; set its rules below"); }
+  catch (err) { toast(err.message, "bad"); }
+};
+
 const ACTION_LABEL = {
   "device.assigned": "Assigned", "device.switched": "Switched", "device.enrolled": "Enrolled", "device.re_enrolled": "Re-enrolled",
   "device.first_sync": "First check-in", "device.online": "Online", "device.error": "Error", "device.billing_failure": "Billing error", "device.enroll_failed": "Enroll failed",
@@ -913,6 +1051,8 @@ const ACTION_LABEL = {
   "account.extra_usage_restored": "Extra usage back", "account.device_login_retired": "Device login", "fleet.no_capacity": "No account left",
   "fleet.capacity_restored": "Accounts back", "account.offer": "Offer", "alerts.test": "Test alert",
   "settings.changed": "Rules",
+  "policy.created": "Policy added", "policy.updated": "Policy changed", "policy.removed": "Policy removed",
+  "usage.exported": "Usage export", "policy.limit_near": "Near token cap", "policy.limit_reached": "Token cap hit", "policy.model_violation": "Model outside policy",
 };
 function auditTable(events, showDevice = true) {
   if (!events.length) return `<div class="empty"><b>Nothing here</b>No matching activity recorded yet.</div>`;
@@ -952,11 +1092,11 @@ function renderAuditFilters() {
 
 /* ---------- navigation (hash-based, so back/forward and reload work) ---------- */
 function showTab(name, focus = false) {
-  if (!["fleet", "users", "usage", "activity"].includes(name) || (name === "users" && !isAdmin())) name = "fleet";
+  if (!["fleet", "users", "usage", "policies", "activity"].includes(name) || (name === "users" && !isAdmin())) name = "fleet";
   tab = name;
   $$("#tabs [data-tab]").forEach((a) => { if (a.dataset.tab === name) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); });
   $$("[data-page]").forEach((p) => { p.hidden = p.dataset.page !== name; });
-  document.title = `${{ fleet: "Fleet", users: "Users", usage: "Usage", activity: "Activity" }[name]} · Fleet`;
+  document.title = `${{ fleet: "Fleet", users: "Users", usage: "Usage", policies: "Policies", activity: "Activity" }[name]} · Fleet`;
   if (name === "usage") loadUsage().catch((e) => { $("#u-people").innerHTML = `<div class="err">${esc(e.message)}</div>`; });
   if (name === "activity") loadAudit().catch((e) => { $("#audit").innerHTML = `<div class="err">${esc(e.message)}</div>`; });
   if (focus) $("#main").focus({ preventScroll: true });
@@ -974,14 +1114,16 @@ function render() {
   $("#fleet-sub").textContent = isAdmin()
     ? "Every device stays signed in to the Claude account with the most room left."
     : "Your machines get a Claude account automatically. Add a device to start.";
-  renderStats(); renderDevices(); renderAuditFilters();
+  renderStats(); renderDevices(); renderAuditFilters(); renderPolicies();
   if (isAdmin()) { renderAccounts(); renderUsers(); }
   if (isSuper()) { renderSettings(); renderAlerts(); renderAuthConfig(); }
   $("#updated").textContent = `Updated ${new Date(data.now).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}`;
 }
 
 async function load() {
-  data = await api("/api/state");
+  const [state, gov] = await Promise.all([api("/api/state"), api("/api/policies")]);
+  data = state;
+  data.gov = gov;
   if (isSuper()) data.authConfig = await api("/api/auth/config");
   render();
 }
@@ -1118,9 +1260,9 @@ $("#user-form").addEventListener("submit", async (e) => {
   const f = new FormData(e.target);
   await busy(e.submitter, async () => {
     try {
-      await api("/api/users", { body: { email: f.get("email"), name: f.get("name"), role: f.get("role"), password: f.get("password") } });
+      await api("/api/users", { body: { email: f.get("email"), name: f.get("name"), role: f.get("role"), password: f.get("password"), policyId: f.get("policyId") || null } });
       e.target.reset(); $("#user-err").textContent = "";
-      toast(`${f.get("email")} can now sign in with Sign in with Microsoft`);
+      toast(`${f.get("email")} can now sign in`);
       await load();
     } catch (err) { $("#user-err").textContent = err.message; }
   });
@@ -1162,7 +1304,7 @@ document.addEventListener("click", async (e) => {
   try {
     let done = "";
     switch (el.dataset.act) {
-      case "alerts-test": await busy(el, () => api("/api/alerts/test", { body: {} })); done = "Test alert sent; check the Teams channel"; break;
+      case "alerts-test": await busy(el, () => api("/api/alerts/test", { body: {} })); done = "Test alert sent; check the channel"; break;
       case "rename-account": {
         const label = await ask({ title: "Rename account", text: a.email, input: a.label || a.email, ok: "Save" });
         if (label === null) return;
@@ -1203,6 +1345,11 @@ document.addEventListener("click", async (e) => {
       case "user-remove":
         if (!await ask({ title: `Remove ${userName(id)}?`, text: "They can't sign in any more. Their devices stay in the fleet without an owner.", ok: "Remove user", danger: true })) return;
         await api(`/api/users/${encodeURIComponent(id)}`, { method: "DELETE" }); done = "User removed"; break;
+      case "policy-delete": {
+        const pol = data.gov.policies.find((x) => x.id === id);
+        if (!await ask({ title: `Remove the ${pol.name} policy?`, text: "Everyone on it moves to the Default policy.", ok: "Remove policy", danger: true })) return;
+        await api(`/api/policies/${id}`, { method: "DELETE" }); done = "Policy removed"; break;
+      }
       case "toggle-device": await api(`/api/devices/${id}`, { method: "PATCH", body: { enabled: !d.enabled } }); done = d.enabled ? `${d.name} paused` : `${d.name} resumed`; break;
       case "delete-device":
         if (!await ask({ title: `Remove ${d.name}?`, text: "Its agent stops syncing. The Claude login already on the device stays as it is.", ok: "Remove device", danger: true })) return;
@@ -1220,6 +1367,7 @@ document.addEventListener("change", async (e) => {
     if (act === "pin") await api(`/api/devices/${id}`, { method: "PATCH", body: { pinnedAccountId: e.target.value || null } });
     else if (act === "owner") await api(`/api/devices/${id}`, { method: "PATCH", body: { ownerEmail: e.target.value || null } });
     else if (act === "user-role") await api(`/api/users/${encodeURIComponent(id)}`, { method: "PATCH", body: { role: e.target.value } });
+    else if (act === "user-policy") await api(`/api/users/${encodeURIComponent(id)}`, { method: "PATCH", body: { policyId: e.target.value || null } });
     else return;
     toast("Saved");
   } catch (err) { toast(err.message, "bad"); }
@@ -1499,6 +1647,7 @@ async function loadUsage() {
 }
 $$("#usage-range button").forEach((b) => b.addEventListener("click", () => {
   usageDays = Number(b.dataset.days);
+  $("#usage-csv").href = `/api/usage.csv?days=${usageDays}`;
   $$("#usage-range button").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
   loadUsage().catch((e) => toast(e.message, "bad"));
 }));
@@ -1520,7 +1669,7 @@ $("#u-people").addEventListener("keydown", (e) => { const r = e.target.closest("
 boot().catch((e) => toast(e.message, "bad"));
 setInterval(() => {
   if ($("#app").hidden || document.hidden || document.querySelector("dialog[open]")
-    || document.activeElement?.closest?.("#user-form, #settings, .toolbar") || document.activeElement?.tagName === "SELECT") return;
+    || document.activeElement?.closest?.("#user-form, #settings, .toolbar, .policy-form") || document.activeElement?.tagName === "SELECT") return;
   load().catch(() => {});
   if (tab === "activity" && auditEvents.length <= 200) loadAudit().catch(() => {});
   if (tab === "usage" && Date.now() - usageLoadedAt > 60_000) loadUsage().catch(() => {});

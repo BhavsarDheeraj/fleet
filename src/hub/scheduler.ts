@@ -17,6 +17,12 @@ export interface SchedDevice {
   assignedAccountId: string | null;
   assignedAt: number | null;
   billingHolds?: Record<string, number>;
+  /** Accounts the owner's policy allows; null or absent means all. */
+  allowedAccountIds?: string[] | null;
+  /** False when the owner's policy forbids paid extra usage. */
+  allowExtra?: boolean;
+  /** Set when policy has signed this device out (e.g. a token cap); it gets no account. */
+  blocked?: string | null;
 }
 
 export interface Assignment {
@@ -103,12 +109,20 @@ export function computeAssignments(
   // Can take devices: plan headroom left below the threshold, or extra usage (paid credits) to fall back on.
   // Accounts on extra usage are shared out like any other working account, so a fresh account doesn't pull every device.
   const working = (id: string) => !exhausted(id) || extraAvailable(usable.get(id)!.usage);
-  const billingBlocked = (d: SchedDevice, id: string) => (d.billingHolds?.[id] ?? 0) > now;
+  // A device whose policy forbids extra usage never sits on an account that is past its plan limit and billing extra.
+  const workingFor = (d: SchedDevice, id: string) => !exhausted(id) || (d.allowExtra !== false && extraAvailable(usable.get(id)!.usage));
+  const onExtra = (id: string) => limitReached(usable.get(id)!.usage) && extraAvailable(usable.get(id)!.usage);
+  const policyAllows = (d: SchedDevice, id: string) =>
+    (d.allowedAccountIds == null || d.allowedAccountIds.includes(id)) && !(d.allowExtra === false && onExtra(id));
+  // Accounts this device can't use right now: a recent billing failure here, or its owner's policy.
+  const billingBlocked = (d: SchedDevice, id: string) => (d.billingHolds?.[id] ?? 0) > now || !policyAllows(d, id);
 
   const pending: SchedDevice[] = [];
   for (const d of devices) {
     if (!d.enabled) {
       result.set(d.id, { accountId: d.assignedAccountId, reason: "device disabled", changed: false });
+    } else if (d.blocked) {
+      result.set(d.id, { accountId: null, reason: d.blocked, changed: d.assignedAccountId !== null });
     } else if (d.pinnedAccountId && usable.has(d.pinnedAccountId) && !billingBlocked(d, d.pinnedAccountId)) {
       const pu = usable.get(d.pinnedAccountId)!.usage;
       assign(d, d.pinnedAccountId, !limitReached(pu) ? "pinned" : extraAvailable(pu) ? "pinned (on extra usage)" : "pinned (account at its limit)");
@@ -116,7 +130,7 @@ export function computeAssignments(
       // The pinned account can't serve requests (paused, not renewed, signed out, or billing errors here):
       // use another account until it recovers, then the branch above moves the device back.
       pending.push(d);
-    } else if (d.assignedAccountId && usable.has(d.assignedAccountId) && !billingBlocked(d, d.assignedAccountId) && working(d.assignedAccountId)) {
+    } else if (d.assignedAccountId && usable.has(d.assignedAccountId) && !billingBlocked(d, d.assignedAccountId) && workingFor(d, d.assignedAccountId)) {
       assign(d, d.assignedAccountId, exhausted(d.assignedAccountId) ? "kept (on extra usage)" : "kept");
     } else {
       pending.push(d);
@@ -166,12 +180,16 @@ export function computeAssignments(
   for (const d of pending) {
     let id = best(d);
     if (!id) {
-      assign(d, d.assignedAccountId, "billing error; no alternative account available");
+      // Policy is a hard rule: leave the device without an account rather than on one it may not use.
+      const cur = d.assignedAccountId;
+      const restricted = d.allowedAccountIds != null || d.allowExtra === false;
+      if (!restricted || (cur && usable.has(cur) && policyAllows(d, cur))) assign(d, cur, "billing error; no alternative account available");
+      else result.set(d.id, { accountId: null, reason: "no account allowed by policy is available", changed: cur !== null });
       continue;
     }
     // A pinned device waiting for its account stays on the working account it already moved to, instead of hopping.
     const cur = d.assignedAccountId;
-    if (d.pinnedAccountId && cur && cur !== d.pinnedAccountId && usable.has(cur) && !billingBlocked(d, cur) && working(cur)) {
+    if (d.pinnedAccountId && cur && cur !== d.pinnedAccountId && usable.has(cur) && !billingBlocked(d, cur) && workingFor(d, cur)) {
       assign(d, cur, "pinned account unavailable, back when it recovers");
       continue;
     }

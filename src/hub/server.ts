@@ -6,7 +6,7 @@ import { OidcProvider } from "./oidc.ts";
 import { deviceCredential, log, type Engine } from "./engine.ts";
 import { extraAvailable, headroom, limitReached, limitResetsAt, utilization } from "./scheduler.ts";
 import type { Store } from "./store.ts";
-import type { Account, AuditEvent, Device, OAuthConfig, OAuthTokens, Role, Settings, User } from "./types.ts";
+import { DEFAULT_POLICY, type Account, type AuditEvent, type Device, type OAuthConfig, type OAuthTokens, type Policy, type Role, type Settings, type User } from "./types.ts";
 import type { AlertSender } from "./alerts.ts";
 
 const SESSION_COOKIE = "fleet_session";
@@ -54,7 +54,7 @@ export interface ServerOptions {
   publicUrl?: string;
   /** Trust X-Forwarded-For / X-Forwarded-Proto from a reverse proxy or tunnel in front of the hub. */
   trustProxy?: boolean;
-  /** Posts account problems to Teams; the test button uses it. */
+  /** Posts problems to the connected alert channels (Teams, Slack); the test button uses it. */
   alerts?: AlertSender;
 }
 
@@ -105,6 +105,7 @@ export function startServer(store: Store, engine: Engine, opts: ServerOptions) {
   const agentSha = () => sha256(agentScript());
   const state = () => store.state;
   const alerts = opts.alerts;
+  const gov = engine.governance;
 
   const str = (v: unknown, field: string, max = 200): string => {
     if (typeof v !== "string" || !v.trim()) throw new HttpError(400, `${field} is required`);
@@ -251,7 +252,7 @@ export function startServer(store: Store, engine: Engine, opts: ServerOptions) {
     return {
       now,
       settings,
-      alerts: { teams: Boolean(alerts?.enabled) },
+      alerts: { channels: alerts?.channels ?? [] },
       accounts: accounts.map((a) => publicAccount(a, devices)),
       devices: devices.map((d) => ({
         id: d.id,
@@ -521,6 +522,45 @@ export function startServer(store: Store, engine: Engine, opts: ServerOptions) {
     };
   });
 
+  // Usage per person and model for a period, as CSV for spreadsheets and chargeback. Same visibility as /api/usage.
+  route("GET", "/api/usage.csv", (ctx) => {
+    const v = requireUser(ctx);
+    const days = Math.min(store.usageRetentionDays, Math.max(1, Number(ctx.url.searchParams.get("days")) || 30));
+    const now = Date.now();
+    const since = Math.floor((now - days * 86_400_000) / 3_600_000) * 3_600_000;
+    const owner = new Map(state().devices.filter((d) => seesAll(v) || d.ownerEmail === v.email).map((d) => [d.id, d.ownerEmail ?? ""]));
+    const rows = new Map<string, { email: string; model: string; turns: number; input: number; output: number; cacheWrite: number; cacheRead: number }>();
+    for (const r of store.usageByModel(since)) {
+      if (!owner.has(r.deviceId)) continue;
+      const email = owner.get(r.deviceId)!;
+      const key = `${email}\n${r.model}`;
+      const row = rows.get(key) ?? { email, model: r.model, turns: 0, input: 0, output: 0, cacheWrite: 0, cacheRead: 0 };
+      row.turns += r.turns; row.input += r.input; row.output += r.output; row.cacheWrite += r.cacheWrite; row.cacheRead += r.cacheRead;
+      rows.set(key, row);
+    }
+    // Quote every cell, and neutralise ones a spreadsheet would run as a formula.
+    const cell = (x: unknown) => {
+      const t = String(x ?? "");
+      return `"${(/^[=+\-@\t\r]/.test(t) ? `'${t}` : t).replace(/"/g, '""')}"`;
+    };
+    const user = (email: string) => state().users.find((u) => u.email === email);
+    const lines = [
+      ["email", "name", "policy", "model", "tokens_counted", "input", "output", "cache_write", "cache_read", "replies", "from_utc", "to_utc"],
+      ...[...rows.values()]
+        .sort((a, b) => a.email.localeCompare(b.email) || (b.input + b.output + b.cacheWrite) - (a.input + a.output + a.cacheWrite))
+        .map((r) => [r.email || "(no owner)", user(r.email)?.name ?? "", r.email ? gov.policyFor(r.email).name : "", r.model,
+          r.input + r.output + r.cacheWrite, r.input, r.output, r.cacheWrite, r.cacheRead, r.turns,
+          new Date(since).toISOString(), new Date(now).toISOString()]),
+    ];
+    audit(ctx, v, { action: "usage.exported", detail: `Exported ${days} day(s) of usage as CSV` });
+    ctx.res.writeHead(200, {
+      "Content-Type": "text/csv; charset=utf-8",
+      "Content-Disposition": `attachment; filename="fleet-usage-${new Date(now).toISOString().slice(0, 10)}-${days}d.csv"`,
+      "Cache-Control": "no-store",
+    });
+    ctx.res.end(lines.map((l) => l.map(cell).join(",")).join("\r\n") + "\r\n");
+  });
+
   route("GET", "/api/audit", (ctx) => {
     const v = requireUser(ctx);
     const q = ctx.url.searchParams;
@@ -582,6 +622,7 @@ export function startServer(store: Store, engine: Engine, opts: ServerOptions) {
       role: ctx.body.role === undefined ? "user" : parseRole(ctx.body.role),
       passwordHash: newPassword(ctx.body.password),
       enabled: true,
+      policyId: ctx.body.policyId && ctx.body.policyId !== DEFAULT_POLICY.id ? findPolicy(String(ctx.body.policyId)).id : null,
       addedBy: v.email,
       createdAt: Date.now(),
       lastLoginAt: null,
@@ -617,9 +658,17 @@ export function startServer(store: Store, engine: Engine, opts: ServerOptions) {
       if (u.email !== v.email) endSessionsFor(u.email);
       changes.push("password reset");
     }
+    if (ctx.body.policyId !== undefined) {
+      const next = ctx.body.policyId ? findPolicy(String(ctx.body.policyId)) : gov.policy(null);
+      const prev = gov.policyFor(u.email);
+      u.policyId = next.id === DEFAULT_POLICY.id ? null : next.id;
+      if (prev.id !== next.id) changes.push(`policy ${prev.name} → ${next.name}`);
+    }
     if (typeof ctx.body.name === "string" && ctx.body.name.trim()) u.name = ctx.body.name.trim().slice(0, 80);
     if (changes.length) audit(ctx, v, { action: "user.updated", detail: `${u.email}: ${changes.join(", ")}` });
+    gov.invalidate();
     store.save();
+    engine.rebalance();
     return { user: publicUser(u) };
   });
 
@@ -637,6 +686,106 @@ export function startServer(store: Store, engine: Engine, opts: ServerOptions) {
       action: "user.removed",
       detail: `Removed ${u.email}` + (owned.length ? `; their ${owned.length} device(s) are now unowned` : ""),
     });
+    return { ok: true };
+  });
+
+  // ---- governance policies ----
+  const parseLimit = (v: unknown, field: string): number | null => {
+    if (v === null || v === "" || v === 0) return null;
+    if (typeof v !== "number" || !Number.isFinite(v) || v < 0 || v > 1e13) throw new HttpError(400, `${field} must be a positive number of tokens, or empty for no limit`);
+    return Math.floor(v);
+  };
+  /** Applies the fields present in `b` to `p`, validating each; returns what changed, for the audit log. */
+  const applyPolicy = (p: Policy, b: Record<string, unknown>): string[] => {
+    const changed: string[] = [];
+    const set = <K extends keyof Policy>(k: K, v: Policy[K], label = String(k)) => {
+      if (JSON.stringify(p[k]) !== JSON.stringify(v)) changed.push(`${label} ${JSON.stringify(p[k])} → ${JSON.stringify(v)}`);
+      p[k] = v;
+    };
+    if (b.name !== undefined) {
+      const name = str(b.name, "name", 60);
+      if (state().policies.some((x) => x !== p && x.name.toLowerCase() === name.toLowerCase())) throw new HttpError(409, `A policy named ${name} already exists`);
+      set("name", name);
+    }
+    if (b.allowedModels !== undefined) {
+      if (!Array.isArray(b.allowedModels) || b.allowedModels.some((m) => typeof m !== "string")) throw new HttpError(400, "allowedModels must be a list of model names");
+      const models = [...new Set((b.allowedModels as string[]).map((m) => m.trim()).filter(Boolean))];
+      if (models.length > 30 || models.some((m) => m.length > 80 || !/^[A-Za-z0-9._\-\[\]/]+$/.test(m))) throw new HttpError(400, "Model names may use letters, digits, . - _ / [ ] (at most 30)");
+      set("allowedModels", models, "models");
+    }
+    if (b.dailyTokenLimit !== undefined) set("dailyTokenLimit", parseLimit(b.dailyTokenLimit, "dailyTokenLimit"), "daily cap");
+    if (b.weeklyTokenLimit !== undefined) set("weeklyTokenLimit", parseLimit(b.weeklyTokenLimit, "weeklyTokenLimit"), "weekly cap");
+    if (b.onLimit !== undefined) {
+      if (b.onLimit !== "alert" && b.onLimit !== "block") throw new HttpError(400, "onLimit must be alert or block");
+      set("onLimit", b.onLimit, "at cap");
+    }
+    if (b.accountIds !== undefined) {
+      if (!Array.isArray(b.accountIds)) throw new HttpError(400, "accountIds must be a list");
+      const ids = [...new Set(b.accountIds.map(String))];
+      for (const id of ids) findAccount(id);
+      set("accountIds", ids, "accounts");
+    }
+    if (b.allowExtraUsage !== undefined) {
+      if (typeof b.allowExtraUsage !== "boolean") throw new HttpError(400, "allowExtraUsage must be true or false");
+      set("allowExtraUsage", b.allowExtraUsage, "extra usage");
+    }
+    if (b.maxDevices !== undefined) {
+      const v = b.maxDevices;
+      if (v !== null && v !== "" && (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > 1000)) throw new HttpError(400, "maxDevices must be a whole number from 1, or empty for no limit");
+      set("maxDevices", v === null || v === "" ? null : (v as number), "max devices");
+    }
+    return changed;
+  };
+  const findPolicy = (id: string) => {
+    const p = state().policies.find((x) => x.id === id);
+    if (!p) throw new HttpError(404, "Policy not found");
+    return p;
+  };
+  const afterPolicyChange = () => {
+    gov.invalidate();
+    store.save();
+    engine.rebalance();
+  };
+
+  route("GET", "/api/policies", (ctx) => {
+    const v = requireUser(ctx);
+    const statuses = [...gov.statuses().values()];
+    if (seesAll(v)) return { policies: state().policies, people: statuses };
+    // Everyone else sees only the rules they follow (not which accounts) and their own totals.
+    const { accountIds: _a, ...mine } = gov.policyFor(v.email);
+    return { policies: [mine], people: statuses.filter((x) => x.email === v.email) };
+  });
+
+  route("POST", "/api/policies", (ctx) => {
+    const v = requireAdmin(ctx);
+    if (state().policies.length >= 50) throw new HttpError(400, "That's a lot of policies; remove one first");
+    if (ctx.body.name === undefined) throw new HttpError(400, "name is required");
+    const p: Policy = { ...DEFAULT_POLICY, id: randomId(), name: "" };
+    applyPolicy(p, ctx.body);
+    state().policies.push(p);
+    audit(ctx, v, { action: "policy.created", detail: `Created policy ${p.name}` });
+    afterPolicyChange();
+    return { policy: p };
+  });
+
+  route("PATCH", "/api/policies/:id", (ctx, [id]) => {
+    const v = requireAdmin(ctx);
+    const p = findPolicy(id!);
+    const changed = applyPolicy(p, ctx.body);
+    if (changed.length) audit(ctx, v, { action: "policy.updated", detail: `${p.name}: ${changed.join(", ")}` });
+    afterPolicyChange();
+    return { policy: p };
+  });
+
+  route("DELETE", "/api/policies/:id", (ctx, [id]) => {
+    const v = requireAdmin(ctx);
+    const p = findPolicy(id!);
+    if (p.id === DEFAULT_POLICY.id) throw new HttpError(400, "The default policy can't be removed");
+    state().policies = state().policies.filter((x) => x !== p);
+    const moved = state().users.filter((u) => u.policyId === p.id);
+    for (const u of moved) u.policyId = null;
+    audit(ctx, v, { action: "policy.removed", detail: `Removed policy ${p.name}` + (moved.length ? `; ${moved.length} person(s) moved to the default policy` : "") });
+    afterPolicyChange();
     return { ok: true };
   });
 
@@ -739,6 +888,13 @@ export function startServer(store: Store, engine: Engine, opts: ServerOptions) {
     for (const d of state().devices) {
       if (d.pinnedAccountId === id) d.pinnedAccountId = null;
     }
+    for (const p of state().policies) {
+      if (!p.accountIds.includes(id!)) continue;
+      p.accountIds = p.accountIds.filter((x) => x !== id);
+      // An empty list means "every account", so say so rather than widen access silently.
+      if (!p.accountIds.length) audit(ctx, v, { action: "policy.updated", detail: `${p.name}: its only allowed account was removed; it now allows every account` });
+    }
+    gov.invalidate();
     store.save();
     engine.rebalance();
     return { ok: true };
@@ -751,6 +907,8 @@ export function startServer(store: Store, engine: Engine, opts: ServerOptions) {
     if (v.role === "superadmin" && typeof ctx.body.ownerEmail === "string") {
       owner = ctx.body.ownerEmail ? findOwner(ctx.body.ownerEmail) : "";
     }
+    const full = gov.canEnroll(owner);
+    if (full) throw new HttpError(403, full);
     const code = enrollmentCode();
     const now = Date.now();
     state().enrollments = state().enrollments.filter((e) => e.expiresAt > now);
@@ -824,9 +982,9 @@ export function startServer(store: Store, engine: Engine, opts: ServerOptions) {
 
   route("POST", "/api/alerts/test", async (ctx) => {
     const v = requireAdmin(ctx);
-    if (!alerts?.enabled) throw new HttpError(400, "Teams alerts are not set up on the server");
+    if (!alerts?.enabled) throw new HttpError(400, "No alert channel is set up on the server");
     try { await alerts.sendTest(v.email); } catch (err) { throw new HttpError(502, err instanceof Error ? err.message : String(err)); }
-    audit(ctx, v, { action: "alerts.test", detail: "Sent a test alert to Teams" });
+    audit(ctx, v, { action: "alerts.test", detail: `Sent a test alert to ${alerts.channels.join(" and ")}` });
     return { ok: true };
   });
 
@@ -895,6 +1053,12 @@ export function startServer(store: Store, engine: Engine, opts: ServerOptions) {
     const prevIdx = device.machineKey
       ? state().devices.findIndex((d) => d.machineKey === device.machineKey || (!d.machineKey && !!hostname && d.hostname === hostname && d.platform === device.platform))
       : -1;
+    // The owner's policy may cap how many devices they have; re-enrolling the same machine doesn't count.
+    const full = gov.canEnroll(device.ownerEmail, prevIdx !== -1 ? state().devices[prevIdx].id : undefined);
+    if (full) {
+      store.audit({ actor: "agent", action: "device.enroll_failed", detail: `Enrollment refused: ${full}`, ownerEmail: device.ownerEmail ?? undefined, ip: clientIp(req) });
+      throw new HttpError(403, full);
+    }
     if (prevIdx !== -1) {
       const prev = state().devices[prevIdx];
       device.id = prev.id;
@@ -1024,18 +1188,30 @@ export function startServer(store: Store, engine: Engine, opts: ServerOptions) {
           : [],
       );
       usageAck = store.addUsage(device.id, usage.seq as number, buckets);
+      if (buckets.length) {
+        gov.checkModels(device, buckets.map((b) => b.model));
+        gov.checkLimits();
+      }
     }
 
     engine.rebalance();
     store.save();
 
     const settings = state().settings;
+    const policy = gov.policyFor(device.ownerEmail);
+    // A login the policy says this device may not hold is removed from it, not just left in place.
+    const signOut = device.enabled && device.assignedAccountId === null &&
+      (device.assignReason.startsWith("blocked by policy") || device.assignReason === "no account allowed by policy is available")
+      ? device.assignReason : undefined;
     // hubUrl: the hub's canonical address. Agents enrolled via an old URL (e.g. a tunnel) move to it.
     const base = {
       enabled: device.enabled,
       pollSeconds: settings.agentPollSeconds,
       deviceName: device.name,
       usageWindowDays: store.usageRetentionDays,
+      // Written to Claude Code's availableModels setting on the device; null removes it.
+      policy: { availableModels: policy.allowedModels.length ? policy.allowedModels : null },
+      ...(signOut ? { signOut } : {}),
       ...(usageAck !== undefined ? { usageAck } : {}),
       ...(billingAck ? { billingAck } : {}),
       ...(publicUrl?.startsWith("https://") ? { hubUrl: publicUrl } : {}),
@@ -1144,6 +1320,7 @@ export function startServer(store: Store, engine: Engine, opts: ServerOptions) {
         }
       }
       const result = await match[2]({ req, res, url, body }, params);
+      if (res.writableEnded) return; // the handler sent its own response (e.g. a CSV download)
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
       res.end(JSON.stringify(result ?? {}));
     } catch (err) {

@@ -147,3 +147,36 @@ test("a new field in Claude's usage response (an offer) is posted once", async (
   offer = {};
   engine.stop();
 });
+
+test("Slack gets the same alerts as Block Kit; both channels are fanned out to and the time zone is configurable", async () => {
+  const slackPosts: any[] = [];
+  const slack = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => { slackPosts.push(JSON.parse(raw)); res.writeHead(200).end("ok"); });
+  });
+  await new Promise<void>((r) => slack.listen(0, "127.0.0.1", r));
+  try {
+    const { Alerts, SlackAlerts } = await import("../src/hub/alerts.ts");
+    const both = new Alerts([
+      new TeamsAlerts(`http://127.0.0.1:${(teams.address() as AddressInfo).port}/hook`, undefined, "Asia/Tokyo"),
+      new SlackAlerts(`http://127.0.0.1:${(slack.address() as AddressInfo).port}/hook`, "https://fleet.example", "Asia/Tokyo"),
+    ]);
+    assert.deepEqual(both.channels, ["Teams", "Slack"]);
+    const before = posts.length;
+    both.handle({ id: "x", at: Date.UTC(2026, 0, 5, 3, 0), actor: "system", action: "policy.limit_reached", ownerEmail: "sam@example.com", detail: "sam@example.com used 2.1M of 2M daily tokens <script>" });
+    for (let i = 0; i < 100 && (slackPosts.length < 1 || posts.length <= before); i++) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(posts.length, before + 1, "Teams got it");
+    const msg = slackPosts[0];
+    assert.equal(msg.text, "Action needed: Token cap reached: sam@example.com");
+    assert.match(msg.blocks[0].text.text, /\*Token cap reached: sam@example\.com\*/);
+    assert.match(msg.blocks[0].text.text, /&lt;script&gt;/, "Slack markup is escaped");
+    assert.equal(msg.blocks[0].accessory.url, "https://fleet.example");
+    assert.match(msg.blocks[1].elements[0].text, /12:00 PM GMT\+9/, "times use FLEET_TIMEZONE");
+    await both.sendTest("root@example.com");
+    assert.equal(slackPosts.length, 2);
+    await assert.rejects(new Alerts([new SlackAlerts(undefined, undefined)]).sendTest("x"), /No alert channel/);
+  } finally {
+    slack.close();
+  }
+});

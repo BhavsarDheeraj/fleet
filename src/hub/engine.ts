@@ -9,6 +9,7 @@ import {
   type Profile,
 } from "./anthropic.ts";
 import { randomId } from "./crypto.ts";
+import { Governance } from "./policy.ts";
 import { computeAssignments, extraAvailable, limitReached, nextReset, resetTimes, utilization } from "./scheduler.ts";
 import type { Store } from "./store.ts";
 import type { Account, Device, DeviceToken, OAuthTokens, Usage } from "./types.ts";
@@ -36,13 +37,25 @@ export function log(...args: unknown[]): void {
   console.log(new Date().toISOString(), ...args);
 }
 
+/** A time for people to read in logs and alerts, in FLEET_TIMEZONE (UTC by default). */
+export function formatTime(t: number, timeZone = process.env.FLEET_TIMEZONE?.trim() || "UTC"): string {
+  try {
+    return new Date(t).toLocaleString("en-US", { timeZone, year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short" });
+  } catch {
+    return new Date(t).toISOString().replace("T", " ").slice(0, 16) + " UTC";
+  }
+}
+
 export class Engine {
   private readonly store: Store;
   private readonly refreshing = new Map<string, Promise<void>>();
   private timer: NodeJS.Timeout | null = null;
+  /** Per-person rules (models, accounts, token caps, devices) the scheduler applies. */
+  readonly governance: Governance;
 
   constructor(store: Store) {
     this.store = store;
+    this.governance = new Governance(store);
   }
 
   get state() {
@@ -198,7 +211,7 @@ export class Engine {
     const before = utilization(prev);
     const after = utilization(next);
     const threshold = this.state.settings.switchThreshold;
-    const fmt = (t: number) => new Date(t).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", dateStyle: "medium", timeStyle: "short" }) + " IST";
+    const fmt = (t: number) => formatTime(t);
     const resets = nextReset(next);
     const when = resets && resets < Number.MAX_SAFE_INTEGER ? ` Resets ${fmt(resets)}.` : "";
     const ev = (action: string, detail: string) => this.store.audit({ actor: "system", action, accountEmail: a.email, detail });
@@ -243,6 +256,8 @@ export class Engine {
     // Stranded: online and enabled, but no account, or only an account that is down or out of usage.
     const stranded = this.state.devices.filter((d) => {
       if (!d.enabled || !this.isOnline(d, now)) return false;
+      // Signed out on purpose (a token cap): not a shortage. A policy whose allowed accounts are all down still is.
+      if (d.assignReason.startsWith("blocked by policy")) return false;
       const a = this.state.accounts.find((x) => x.id === d.assignedAccountId);
       return !a || !this.isUsable(a, now) || (limitReached(a.usage) && !extraAvailable(a.usage));
     });
@@ -304,6 +319,7 @@ export class Engine {
         billingHolds: d.billingHolds,
         assignedAccountId: d.assignedAccountId,
         assignedAt: d.assignedAt,
+        ...(this.governance?.forDevice(d, now) ?? {}),
       })),
       settings,
       now,

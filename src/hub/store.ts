@@ -3,8 +3,10 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { decrypt, encrypt, loadOrCreateMasterKey, randomId } from "./crypto.ts";
 import {
+  DEFAULT_POLICY,
   DEFAULT_SETTINGS,
   type Account,
+  type Policy,
   type AuditEvent,
   type DeviceToken,
   type OAuthTokens,
@@ -17,10 +19,17 @@ import {
 type StoredAccount = Omit<Account, "tokens" | "deviceToken"> & { tokens: string; deviceToken: string | null };
 
 /** The state that is kept as single values rather than rows. */
-const META_KEYS = ["settings", "enrollments", "sessions", "auth"] as const;
+const META_KEYS = ["settings", "enrollments", "sessions", "auth", "policies"] as const;
 type MetaKey = (typeof META_KEYS)[number];
 
 /** Older hubs called the plain role "dev" and had no per-user passwords. */
+/** Policies as stored, with any missing fields filled and the default policy first. */
+export function withDefaultPolicy(list: Policy[]): Policy[] {
+  const filled = list.map((p) => ({ ...DEFAULT_POLICY, ...p }));
+  const def = filled.find((p) => p.id === DEFAULT_POLICY.id) ?? { ...DEFAULT_POLICY };
+  return [def, ...filled.filter((p) => p !== def)];
+}
+
 function migrateUser(u: User): User {
   const role = (u.role as string) === "dev" ? "user" : u.role;
   return { ...u, role, passwordHash: u.passwordHash ?? null };
@@ -172,6 +181,7 @@ export class Store {
       // Sessions without an email came from the old shared dashboard password; they no longer map to a person.
       sessions: getMeta<State["sessions"]>("sessions", []).filter((x) => typeof x.email === "string" && x.email !== "" && x.email !== "password"),
       auth: this.openAuth(getMeta<AuthConfig>("auth", { oauth: null })),
+      policies: withDefaultPolicy(getMeta<Policy[]>("policies", [])),
     };
   }
 
@@ -196,6 +206,7 @@ export class Store {
       enrollments: (raw.enrollments as State["enrollments"]) ?? [],
       sessions: [],
       auth: { oauth: null },
+      policies: withDefaultPolicy([]),
     };
     this.pendingAudit = raw.audit ?? [];
     this.flush();
@@ -352,6 +363,14 @@ export class Store {
     return this.db
       .prepare("SELECT device_id AS deviceId, COUNT(DISTINCT session) AS sessions FROM usage_sessions WHERE hour >= ? GROUP BY device_id")
       .all(since) as never;
+  }
+
+  /** Counted tokens (input + output + cache writes) per device for hours at or after `since`. */
+  tokensSince(since: number): Map<string, number> {
+    const rows = this.db
+      .prepare("SELECT device_id AS deviceId, SUM(input + output + cache_write) AS tokens FROM usage_hourly WHERE hour >= ? GROUP BY device_id")
+      .all(since) as { deviceId: string; tokens: number }[];
+    return new Map(rows.map((r) => [r.deviceId, Number(r.tokens)]));
   }
 
   /** Most recent usage hour per device (any age still retained). */

@@ -14,7 +14,7 @@ import { homedir, hostname, platform, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const AGENT_VERSION = "0.7.0";
+const AGENT_VERSION = "0.8.0";
 // Bounds every `security`/`ps` call: a hung Keychain prompt must not freeze the sync loop.
 const SPAWN_TIMEOUT_MS = 20_000;
 const HOME = homedir();
@@ -25,6 +25,7 @@ const CLAUDE_JSON = process.env.CLAUDE_CONFIG_DIR ? join(CLAUDE_CONFIG_DIR, ".cl
 const USAGE_STATE_FILE = join(FLEET_DIR, "usage-state.json");
 const BILLING_STATE_FILE = join(FLEET_DIR, "billing-state.json");
 const LINUX_CREDENTIALS = join(CLAUDE_CONFIG_DIR, ".credentials.json");
+const CLAUDE_SETTINGS = join(CLAUDE_CONFIG_DIR, "settings.json");
 const KEYCHAIN_SERVICE = "Claude Code-credentials";
 const KEYCHAIN_ACCOUNT = process.env.USER ?? userInfo().username;
 const SERVICE_LABEL = "com.claude-fleet.agent";
@@ -152,6 +153,65 @@ function applyCredentials(credentials) {
   writeCredentialStore(next);
   if (credentials.oauthAccount) writeOauthAccount(credentials.oauthAccount);
   return fingerprint(claudeAiOauth);
+}
+
+/** Removes the hub's login from this machine (policy signed it out). Other stored tokens (MCP etc.) stay. */
+function removeCredentials() {
+  const store = readCredentialStore();
+  if (store?.claudeAiOauth) {
+    const { claudeAiOauth: _drop, ...rest } = store;
+    writeCredentialStore(rest);
+  }
+  const cfg = readClaudeJson();
+  if (cfg?.oauthAccount) {
+    const { oauthAccount: _gone, ...rest } = cfg;
+    const mode = statSync(CLAUDE_JSON).mode & 0o777;
+    writeAtomic(CLAUDE_JSON, JSON.stringify(rest, null, 2), mode);
+  }
+}
+
+// ---------- model policy ----------
+// The hub's policy lists the models people may pick. Claude Code reads that list from `availableModels` in the
+// user's settings.json (with enforceAvailableModels so the Default choice is limited too). The agent remembers what
+// the setting held before, and puts it back when the policy stops limiting models.
+
+const sameList = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((x, i) => x === b[i]);
+
+function applyModelPolicy(cfg, models) {
+  let settings = {};
+  if (existsSync(CLAUDE_SETTINGS)) {
+    try {
+      settings = JSON.parse(readFileSync(CLAUDE_SETTINGS, "utf8"));
+    } catch {
+      // Never overwrite a settings file we can't parse; the person may be mid-edit.
+      return "Could not apply the model policy: ~/.claude/settings.json is not valid JSON";
+    }
+    if (!settings || typeof settings !== "object" || Array.isArray(settings)) return "Could not apply the model policy: settings.json is not an object";
+  }
+  const managed = cfg.modelPolicy ?? null;
+  let next = null;
+  if (models) {
+    if (sameList(settings.availableModels, models) && settings.enforceAvailableModels === true && managed) return null;
+    const prev = managed ? managed.prev : { availableModels: settings.availableModels, enforceAvailableModels: settings.enforceAvailableModels };
+    next = { ...settings, availableModels: models, enforceAvailableModels: true };
+    cfg.modelPolicy = { models, prev };
+  } else {
+    if (!managed) return null;
+    next = { ...settings };
+    // Only undo what we wrote; if the person changed it since, leave their value.
+    if (sameList(settings.availableModels, managed.models)) {
+      if (managed.prev?.availableModels === undefined) delete next.availableModels;
+      else next.availableModels = managed.prev.availableModels;
+      if (managed.prev?.enforceAvailableModels === undefined) delete next.enforceAvailableModels;
+      else next.enforceAvailableModels = managed.prev.enforceAvailableModels;
+    }
+    cfg.modelPolicy = null;
+  }
+  mkdirSync(CLAUDE_CONFIG_DIR, { recursive: true });
+  const mode = existsSync(CLAUDE_SETTINGS) ? statSync(CLAUDE_SETTINGS).mode & 0o777 : 0o644;
+  writeAtomic(CLAUDE_SETTINGS, JSON.stringify(next, null, 2) + "\n", mode);
+  log(models ? `model policy applied: ${models.join(", ")}` : "model policy removed");
+  return null;
 }
 
 function countClaudeSessions() {
@@ -475,7 +535,7 @@ async function syncOnce(cfg, lastError) {
     activeSessions: countClaudeSessions(),
     applied: applied ? { accountId: applied.accountId, version: applied.version } : null,
     localMatchesApplied,
-    lastError,
+    lastError: lastError || cfg.policyError || "",
   };
   const usage = cfg.usageWindowDays === 0 ? null : usageForSync(cfg.usageWindowDays ?? 14);
   if (usage) body.usage = usage;
@@ -514,6 +574,21 @@ async function syncOnce(cfg, lastError) {
         ? Math.max(applied.since ?? 0, res.assignment.assignedAt ?? 0) || Date.now()
         : Date.now() };
     cfg.lastReportedFingerprint = newFp;
+  }
+  if (res.signOut && !res.assignment && cfg.applied && localMatchesApplied) {
+    removeCredentials();
+    log(`signed out by policy: ${res.signOut}`);
+    cfg.applied = null;
+    cfg.lastReportedFingerprint = null;
+  }
+  if (res.policy && typeof res.policy === "object") {
+    const models = Array.isArray(res.policy.availableModels) ? res.policy.availableModels.filter((m) => typeof m === "string") : null;
+    try {
+      cfg.policyError = applyModelPolicy(cfg, models && models.length ? models : null);
+    } catch (err) {
+      cfg.policyError = `Could not apply the model policy: ${err.message}`;
+    }
+    if (cfg.policyError) log(cfg.policyError);
   }
   if (cfg.applied && res.assignment?.accountId === cfg.applied.accountId && typeof res.assignment.assignedAt === "number") {
     cfg.applied.since = Math.max(cfg.applied.since ?? 0, res.assignment.assignedAt);

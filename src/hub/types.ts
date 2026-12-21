@@ -150,11 +150,6 @@ export interface EnrollmentCode {
   createdBy?: string;
 }
 
-/**
- * superadmin: changes anything (Claude accounts, rules, alerts, users and their roles, any device).
- * admin: sees everything (every person's usage, all devices, accounts and activity) but changes only their own devices.
- * dev: sees and manages only their own devices and usage.
- */
 /** superadmin: runs the fleet. admin: sees everyone, changes only their own devices. user: sees only their own. */
 export type Role = "superadmin" | "admin" | "user";
 
@@ -166,10 +161,52 @@ export interface User {
   /** scrypt hash. Every user signs in with email and password; OAuth sign-in is optional on top. */
   passwordHash: string | null;
   enabled: boolean;
+  /** Policy this person follows; null or unknown means the default policy. */
+  policyId?: string | null;
   addedBy: string;
   createdAt: number;
   lastLoginAt: number | null;
 }
+
+/** What the hub does when someone reaches a token cap. */
+export type LimitAction = "alert" | "block";
+
+/**
+ * Governance rules for a group of people. Every user follows exactly one policy; the "default" policy always exists.
+ * Token caps count input + output + cache-write tokens (cache reads are excluded), summed over the person's devices,
+ * per UTC day and per week starting Monday 00:00 UTC.
+ */
+export interface Policy {
+  id: string;
+  name: string;
+  /**
+   * Models people may pick in Claude Code, written to each device's `availableModels` setting. Entries are family
+   * aliases ("sonnet"), version prefixes ("opus-4-5") or model IDs. Empty means every model.
+   */
+  allowedModels: string[];
+  dailyTokenLimit: number | null;
+  weeklyTokenLimit: number | null;
+  /** "alert": log and alert only. "block": also sign the person's devices out until the period resets. */
+  onLimit: LimitAction;
+  /** Claude accounts these people's devices may use. Empty means every account. */
+  accountIds: string[];
+  /** May devices keep working on paid extra usage once an account's plan limit is used up. */
+  allowExtraUsage: boolean;
+  /** Most devices one person may enroll; null means no limit. */
+  maxDevices: number | null;
+}
+
+export const DEFAULT_POLICY: Policy = {
+  id: "default",
+  name: "Default",
+  allowedModels: [],
+  dailyTokenLimit: null,
+  weeklyTokenLimit: null,
+  onLimit: "alert",
+  accountIds: [],
+  allowExtraUsage: true,
+  maxDevices: null,
+};
 
 export interface AuditEvent {
   id: string;
@@ -202,6 +239,8 @@ export interface State {
   sessions: AdminSession[];
   auth: AuthConfig;
   users: User[];
+  /** Always holds the "default" policy first. */
+  policies: Policy[];
 }
 
 /** Generic OpenID Connect provider (Microsoft Entra ID, Google, Okta, Keycloak, ...). */

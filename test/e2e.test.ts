@@ -1,7 +1,7 @@
 // Runs the real hub and agent against a fake Anthropic API. Never touches the real keychain.
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -509,6 +509,48 @@ test("full flow: accounts, devices, distribution, failover, import", async (t) =
       const afterCli = (await api("/api/state")).devices.find((d: { id: string }) => d.id === cfg.deviceId);
       assert.notEqual(afterCli.assignedAccountId, next, "a real Claude Code billing error should trigger failover");
     }
+  });
+
+  await t.test("governance: allowed models, allowed accounts and a token cap reach the device", async () => {
+    const home = homes[0]!;
+    const alice = (await api("/api/state")).accounts.find((a: { email: string }) => a.email === "alice@example.com");
+    const settingsFile = join(home, ".claude", "settings.json");
+    // The person's own settings, including their own model list, must survive the policy coming and going.
+    writeFileSync(settingsFile, JSON.stringify({ theme: "dark", availableModels: ["opus"] }));
+    const { policy } = await api("/api/policies", { name: "Locked", allowedModels: ["sonnet"], accountIds: [alice.id] });
+    await api("/api/users/root@example.com", { policyId: policy.id }, "PATCH");
+    await agent(home, "once");
+    const readSettings = () => JSON.parse(readFileSync(settingsFile, "utf8"));
+    assert.deepEqual(readSettings(), { theme: "dark", availableModels: ["sonnet"], enforceAvailableModels: true });
+    assert.equal(localEmail(home), "alice@example.com", "only the allowed account is used");
+
+    // A model outside the list shows up in the activity log.
+    const dir = join(home, ".claude", "projects", "-work-app");
+    appendFileSync(join(dir, "s1.jsonl"), JSON.stringify({ type: "assistant", timestamp: new Date().toISOString(), sessionId: "s1",
+      message: { id: "gov-1", model: "claude-opus-5-5", usage: { input_tokens: 10, output_tokens: 500, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } }) + "\n");
+    const usageState = join(home, ".claude-fleet", "usage-state.json");
+    writeFileSync(usageState, JSON.stringify({ ...JSON.parse(readFileSync(usageState, "utf8")), lastScanAt: 0 })); // scan now
+    await agent(home, "once");
+    const events = (await api("/api/audit?limit=300")).events as { action: string; detail: string }[];
+    assert.ok(events.some((e) => e.action === "policy.model_violation" && e.detail.includes("claude-opus-5-5")));
+
+    // Over a blocking daily cap, the device is signed out; lifting the cap signs it back in.
+    await api(`/api/policies/${policy.id}`, { dailyTokenLimit: 100, onLimit: "block" }, "PATCH");
+    await agent(home, "once");
+    assert.equal(localCreds(home).claudeAiOauth, undefined);
+    assert.equal(JSON.parse(readFileSync(join(home, ".claude.json"), "utf8")).oauthAccount, undefined);
+    const dev = (await api("/api/state")).devices.find((d: { name: string }) => d.name === "mac1");
+    assert.match(dev.assignReason, /blocked by policy: daily token limit/);
+    const people = (await api("/api/policies")).people as { email: string; dayTokens: number; blocked: string | null }[];
+    assert.ok(people.find((p) => p.email === "root@example.com")!.dayTokens >= 510);
+    await api(`/api/policies/${policy.id}`, { dailyTokenLimit: null }, "PATCH");
+    await agent(home, "once");
+    assert.equal(localEmail(home), "alice@example.com");
+
+    // Removing the policy puts the person back on the default policy and restores their own model list.
+    await api(`/api/policies/${policy.id}`, undefined, "DELETE");
+    await agent(home, "once");
+    assert.deepEqual(readSettings(), { theme: "dark", availableModels: ["opus"] });
   });
 
   await t.test("device and dashboard auth are enforced", async () => {
