@@ -1,0 +1,20 @@
+{
+  "name": "fleet",
+  "version": "0.1.0",
+  "description": "Pool multiple Claude accounts and auto-distribute them across your devices by remaining usage.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=23.6"
+  },
+  "scripts": {
+    "hub": "node --env-file-if-exists=.env src/hub/main.ts",
+    "agent": "node src/agent/agent.mjs",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "npx -y -p typescript@5.9 tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.2",
+    "typescript": "5.9"
+  }
+}

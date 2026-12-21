@@ -1,0 +1,66 @@
+name: CI / CD
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: node --check src/agent/agent.mjs
+      - run: npm test
+      - run: bash -n deploy/setup.sh && bash -n deploy/release.sh
+
+  deploy:
+    needs: test
+    # Optional: set the repo variable FLEET_PUBLIC_URL and the DEPLOY_* secrets to ship main to your own VM.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.FLEET_PUBLIC_URL != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: production
+      url: ${{ vars.FLEET_PUBLIC_URL }}
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package release
+        run: |
+          echo "${GITHUB_SHA::7}" > RELEASE
+          tar czf release.tgz RELEASE package.json src public
+      - name: Ship to VM
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy -o IdentitiesOnly=yes "deploy@$DEPLOY_HOST" < release.tgz
+      - name: Public health check
+        run: |
+          for i in $(seq 1 10); do
+            curl -fsS -m 5 "${{ vars.FLEET_PUBLIC_URL }}/healthz" && exit 0
+            sleep 3
+          done
+          exit 1
