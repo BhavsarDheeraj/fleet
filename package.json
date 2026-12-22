@@ -1,7 +1,25 @@
 {
   "name": "fleet",
-  "version": "0.1.0",
-  "description": "Pool multiple Claude accounts and auto-distribute them across your devices by remaining usage.",
+  "version": "0.0.1",
+  "description": "A control plane for Claude Code logins: pool Claude accounts and keep every machine on the one with the most usage left.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/BhavsarDheeraj/fleet.git"
+  },
+  "homepage": "https://github.com/BhavsarDheeraj/fleet#readme",
+  "bugs": {
+    "url": "https://github.com/BhavsarDheeraj/fleet/issues"
+  },
+  "keywords": [
+    "claude-code",
+    "claude",
+    "anthropic",
+    "self-hosted",
+    "governance",
+    "usage-tracking",
+    "failover"
+  ],
   "type": "module",
   "private": true,
   "engines": {
